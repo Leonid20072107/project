@@ -1,0 +1,793 @@
+from controller import Robot
+import math, collections, os
+from contextlib import redirect_stdout
+import cv2
+import numpy as np
+from pupil_apriltags import Detector
+
+TIMESTEP = 64          #Шаг симуляции
+MAX_SPEED = 3.0        #Максимальная скорость колёс
+WHEEL_R   = 0.033      #Радиус колеса
+WHEEL_D   = 0.160      #Расстояние между колёсами
+
+CELL = 0.03            #Размер одной ячейки карты 
+COLS = 230             #Ширина карты в ячейках
+ROWS = 230             #Высота карты в ячейках
+OX   = -3.5            #Смещение начала координат карты по X
+OY   = -3.5            #Смещение начала координат карты по Y
+
+L_HIT   =  0.8         #Добавляем при попадании луча (препятствие)
+L_MISS  = -0.45        #Добавляем при промахе луча (свободно)
+L_OCC   =  1.6         #Порог: ячейка считается занятой
+L_FREE  = -1.2         #Порог: ячейка считается свободной
+L_CLAMP = 10.0         #Максимальное накопленное значение 
+LID_MAX = 3.0          #Максимальная дальность лидара 
+LID_MIN = 0.12         #Минимальная дальность лидара 
+LID_DEG = 110          #Половина угла обзора лидара 
+
+GOAL_R  = 0.45         #Радиус «достижения» цели 
+SAFE_F  = 0.28         #Критическое расстояние спереди — экстренный манёвр
+SLOW_F  = 0.55         #Расстояние спереди — начало торможения
+SAFE_S  = 0.22         #Критическое расстояние сбоку
+T_EXPLORE = 260        #Время активного исследования затем переход в MOP
+T_TOTAL   = 300        #Полное время работы
+
+TAG_MAP = {
+    0: {"x":  2.97,  "y":  0.01},
+    1: {"x":  0.02,  "y": -2.98},
+    2: {"x": -2.99,  "y": -1.3337e-05},
+    3: {"x": -0.0122,"y":  2.97},
+}
+
+
+def adiff(a, b):
+    d = a - b
+    while d >  math.pi: d -= 2 * math.pi
+    while d < -math.pi: d += 2 * math.pi
+    return d
+
+def w2c(wx, wy):
+    """Мировые координаты (м) → индексы ячейки карты"""
+    return int((wx - OX) / CELL), int((wy - OY) / CELL)
+
+def c2w(cx, cy):
+    """Индексы ячейки → мировые координаты центра ячейки """
+    return cx * CELL + OX + CELL / 2, cy * CELL + OY + CELL / 2
+
+def inb(cx, cy):
+    """Проверяет, что ячейка (cx, cy) находится внутри границ карты"""
+    return 0 <= cx < COLS and 0 <= cy < ROWS
+
+def bres(x0, y0, x1, y1):
+
+    pts = []
+    dx, dy = abs(x1 - x0), abs(y1 - y0)
+    sx = 1 if x0 < x1 else -1
+    sy = 1 if y0 < y1 else -1
+    e  = dx - dy
+    while True:
+        pts.append((x0, y0))
+        if x0 == x1 and y0 == y1:
+            break
+        e2 = 2 * e
+        if e2 > -dy: e -= dy; x0 += sx
+        if e2 <  dx: e += dx; y0 += sy
+    return pts
+
+
+# ════════════════════════════════════════════════════════════════════════════
+class Grid:
+    """
+    Occupancy Grid — вероятностная карта препятствий
+    Каждая ячейка хранит логарифмическое отношение правдоподобия (log-odds):
+      > L_OCC  → занято (препятствие)
+      < L_FREE → свободно
+      иначе    → неизвестно
+    """
+
+    def __init__(self):
+        self.lo  = [[0.0]   * ROWS for _ in range(COLS)]
+        self.vis = [[False] * ROWS for _ in range(COLS)]
+
+    def update(self, rx, ry, theta, ranges, angles):
+        """
+        Обновляет карту по одному скану лидара
+        rx, ry — позиция робота 
+        theta  — курс робота 
+        ranges — массив дальностей 
+        angles — соответствующие углы лучей 
+        """
+        cx, cy = w2c(rx, ry)
+        if inb(cx, cy):
+            self.vis[cx][cy] = True  #помечаем ячейку робота как посещённую
+
+        for r, a in zip(ranges, angles):
+            if r is None or math.isnan(r) or math.isinf(r) or r < LID_MIN:
+                continue
+            r = min(r, LID_MAX)
+
+            #Конечная точка луча в мировых координатах
+            wa = theta + a
+            ex = rx + r * math.cos(wa)
+            ey = ry + r * math.sin(wa)
+            ecx, ecy = w2c(ex, ey)
+
+            #Трассируем луч ячейка за ячейкой
+            ray = bres(cx, cy, ecx, ecy)
+            if len(ray) < 2:
+                continue
+            for j, (bx, by) in enumerate(ray):
+                if not inb(bx, by):
+                    break
+                if j == len(ray) - 1:
+                    #Последняя ячейка — попадание (препятствие), если луч не уткнулся в максимум
+                    if r < LID_MAX * 0.97:
+                        self._add(bx, by, L_HIT)
+                else:
+                    #Промежуточные ячейки — луч прошёл насквозь, значит свободно
+                    if self.lo[bx][by] < L_OCC:
+                        self._add(bx, by, L_MISS)
+
+    def _add(self, cx, cy, v):
+        self.lo[cx][cy] = max(-L_CLAMP, min(L_CLAMP, self.lo[cx][cy] + v))
+
+    def occ(self, cx, cy):  return self.lo[cx][cy] >= L_OCC   # занято?
+    def free(self, cx, cy): return self.lo[cx][cy] <= L_FREE  # свободно?
+    def unk(self, cx, cy):  return not self.occ(cx, cy) and not self.free(cx, cy)  # неизвестно?
+
+    def coverage(self):
+        explored = 0
+        total_circle = 0
+        mid_x, mid_y = COLS // 2, ROWS // 2
+        for x in range(COLS):
+            for y in range(ROWS):
+                if (x - mid_x) ** 2 + (y - mid_y) ** 2 <= 101 ** 2:
+                    total_circle += 1
+                    if self.free(x, y) or self.occ(x, y):
+                        explored += 1
+        return 100.0 * explored / max(total_circle, 1)
+
+    def save(self, path):
+        """
+        Сохраняет карту в формате PGM:
+          чёрный  → занято
+          белый   → свободно
+          серый   → неизвестно
+        """
+        with open(path, "wb") as f:
+            f.write(f"P5\n{COLS} {ROWS}\n255\n".encode())
+            for y in range(ROWS - 1, -1, -1):   # Y инвертирован (ось вверх)
+                row = bytearray()
+                for x in range(COLS):
+                    v = self.lo[x][y]
+                    if   v >  1.0: row.append(0)    # занято  чёрный
+                    elif v < -1.0: row.append(255)  # свободно  белый
+                    else:          row.append(127)  # неизвестно  серый
+                f.write(bytes(row))
+
+
+_visited_goals = []
+
+
+def frontiers(grid):
+    fc = set()
+    for x in range(1, COLS - 1):
+        for y in range(1, ROWS - 1):
+            if not grid.free(x, y):
+                continue
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                if grid.unk(x + dx, y + dy):
+                    fc.add((x, y))
+                    break
+
+    #BFS-кластеризация фронтирных ячеек
+    seen = set()
+    clusters = []
+    for seed in fc:
+        if seed in seen:
+            continue
+        cl, q = [], collections.deque([seed])
+        seen.add(seed)
+        while q:
+            cx, cy = q.popleft()
+            cl.append((cx, cy))
+            for dx, dy in ((1,0),(-1,0),(0,1),(0,-1),(1,1),(-1,1),(1,-1),(-1,-1)):
+                nb = (cx + dx, cy + dy)
+                if nb in fc and nb not in seen:
+                    seen.add(nb)
+                    q.append(nb)
+        if len(cl) >= 3:
+            mx = sum(c[0] for c in cl) // len(cl)
+            my = sum(c[1] for c in cl) // len(cl)
+            clusters.append((mx, my, len(cl)))
+
+    clusters.sort(key=lambda c: -c[2])  #самые большие кластеры — первыми
+    return clusters
+
+
+def best_frontier(clusters, rx, ry):
+    if not clusters:
+        return None
+    cx0, cy0 = w2c(rx, ry)
+    best, bs = None, -1
+    for cx, cy, sz in clusters:
+        d = math.sqrt((cx - cx0) ** 2 + (cy - cy0) ** 2)
+        d_meters = d * CELL
+
+        #Штрафуем цели, которые уже посещались недавно
+        revisit = 1.0
+        for gx, gy in _visited_goals[-10:]:
+            if math.sqrt((cx - gx) ** 2 + (cy - gy) ** 2) < 12:
+                revisit *= 0.15
+
+        s = (sz * revisit) / (d_meters + 0.2)
+        if s > bs:
+            bs, best = s, (cx, cy)
+    return best
+
+
+# ════════════════════════════════════════════════════════════════════════════
+class Disp:
+    """
+    Визуализирует occupancy grid на дисплее
+    Цвета ячеек:
+      тёмно-серый — неизвестно
+      зелёный     — посещено/свободно
+      светлый     — свободно, но не посещено
+      чёрный      — занято
+      голубой     — фронтиры
+      жёлтый      — текущая цель
+      красный     — позиция робота
+    """
+
+    def __init__(self, dev):
+        self.d  = dev
+        self.ok = dev is not None
+        if self.ok:
+            self.W  = dev.getWidth()
+            self.H  = dev.getHeight()
+            self.sc = max(1, min(self.W // COLS, self.H // ROWS))  #пикселей на ячейку
+            dev.setColor(0x333344)
+            dev.fillRectangle(0, 0, self.W, self.H)
+
+    def draw(self, grid, frs, gcx, gcy, rx, ry):
+        if not self.ok:
+            return
+        d, sc = self.d, self.sc
+        #Рисуем карту
+        for x in range(COLS):
+            for y in range(ROWS):
+                px, py = x * sc, (ROWS - 1 - y) * sc   #Y инвертирован
+                if px + sc > self.W or py + sc > self.H:
+                    continue
+                v = grid.lo[x][y]
+                if   v > 1.0:              c = 0x111111   # занято
+                elif grid.vis[x][y]:       c = 0x88CC88   # посещено
+                elif v < -1.0:             c = 0xEEEEEE   # свободно
+                else:                      c = 0x445566   # неизвестно
+                d.setColor(c)
+                d.fillRectangle(px, py, sc, sc)
+        #Фронтиры (первые 15)
+        d.setColor(0x00CCFF)
+        for cx, cy, _ in frs[:15]:
+            px, py = cx * sc, (ROWS - 1 - cy) * sc
+            if px + sc <= self.W and py + sc <= self.H:
+                d.fillRectangle(px, py, sc, sc)
+        #Текущая цель
+        if gcx is not None:
+            d.setColor(0xFFDD00)
+            px, py = gcx * sc, (ROWS - 1 - gcy) * sc
+            d.fillRectangle(max(0, px - sc), max(0, py - sc), sc * 3, sc * 3)
+        #Позиция робота
+        rcx, rcy = w2c(rx, ry)
+        d.setColor(0xFF3333)
+        px, py = rcx * sc, (ROWS - 1 - rcy) * sc
+        d.fillRectangle(max(0, px - sc), max(0, py - sc), sc * 3, sc * 3)
+
+
+# ════════════════════════════════════════════════════════════════════════════
+class Nav:
+    def __init__(self):
+        self.mode     = "DRIVE"
+        self.esc_ctr  = 0       #счётчик шагов режима ESCAPE
+        self.esc_dir  = 1       #направление разворота при выходе из тупика
+        self.wall_ctr = 0       #счётчик шагов «упёрся в стену»
+        self.stuck    = 0       #счётчик шагов без движения
+        self.px = self.py = 0.0 #предыдущая позиция (для детекции застревания)
+        self.need_new_goal = False
+
+    def _sectors(self, ranges, angles):
+        """
+        Делит скан лидара на три сектора:
+          front  [-45°, +45°]
+          left   [+50°, +130°]
+          right  [-130°, -50°]
+        Возвращает минимальные дальности в каждом секторе
+        """
+        fv, lv, rv = [], [], []
+        for r, a in zip(ranges, angles):
+            if r is None or math.isinf(r) or math.isnan(r):
+                continue
+            deg = math.degrees(a) % 360
+            if deg > 180: deg -= 360
+            if   -45 <= deg <=  45: fv.append(r)
+            elif  50 <= deg <= 130: lv.append(r)
+            elif -130 <= deg <= -50: rv.append(r)
+        return (min(fv) if fv else 9.9,
+                min(lv) if lv else 9.9,
+                min(rv) if rv else 9.9)
+
+    def step(self, bot, gx, gy, ranges, angles):
+        """
+
+          1. Проверяем достижение цели
+          2. Проверяем застревание- ESCAPE
+          3. Если стена спереди - поворот
+          4. Иначе — пропорциональное управление курсом + репульсия от стен
+        """
+        dx, dy = gx - bot.x, gy - bot.y
+        dist   = math.sqrt(dx * dx + dy * dy)
+
+        #Радиус «прибытия» меньше в режиме MOP 
+        r_arrival = 0.12 if bot.state == "MOP" else GOAL_R
+        if dist < r_arrival:
+            bot.stop()
+            self.mode = "DRIVE"
+            return True
+
+        front, left, right = self._sectors(ranges, angles)
+
+        #Детекция застревания: если за шаг переместились меньше 4 мм
+        moved = math.sqrt((bot.x - self.px) ** 2 + (bot.y - self.py) ** 2)
+        self.px, self.py = bot.x, bot.y
+        self.stuck = 0 if moved > 0.004 else self.stuck + 1
+
+        #Переход в ESCAPE после 40 шагов без движения
+        if self.stuck > 40 and self.mode != "ESCAPE":
+            self.mode    = "ESCAPE"
+            self.esc_ctr = 60
+            self.esc_dir = 1 if left > right else -1  #разворачиваемся в сторону большего пространства
+            self.stuck   = 0
+
+        if self.mode == "ESCAPE":
+            if self.esc_ctr > 30:
+                bot.vel(-MAX_SPEED * 0.75, -MAX_SPEED * 0.75)  #назад
+            else:
+                s = MAX_SPEED * 0.75
+                bot.vel(-s * self.esc_dir, s * self.esc_dir)   #разворот
+            self.esc_ctr -= 1
+            if self.esc_ctr <= 0:
+                self.mode = "DRIVE"
+                self.need_new_goal = True   #после выхода нужна новая цель
+            return False
+
+        #Препятствие спереди 
+        if front < SAFE_F:
+            self.wall_ctr += 1
+            s = MAX_SPEED * 0.6
+            bot.vel((-s, s) if left >= right else (s, -s))  #поворот в сторону просвета
+            if self.wall_ctr > 45:   #слишком долго крутимся — уходим в ESCAPE
+                self.mode    = "ESCAPE"
+                self.esc_ctr = 60
+                self.esc_dir = 1 if left > right else -1
+                self.wall_ctr = 0
+            return False
+        self.wall_ctr = 0
+
+        #Нормальное движение к цели
+        desired = math.atan2(dy, dx)   #желаемый курс
+        err     = adiff(desired, bot.theta)
+
+        #Если отклонение > 60° — сначала разворачиваемся на месте
+        if abs(err) > math.radians(60):
+            s = MAX_SPEED * 0.65
+            bot.vel((-s, s) if err > 0 else (s, -s))
+            return False
+
+        #Добавляем репульсию от стен к ошибке курса
+        steer = 0.0
+        if front < SLOW_F:
+            push   = 1.5 * (1.0 - front / SLOW_F)
+            steer += push if left >= right else -push   #отворачиваем от ближней стены
+        if left  < SAFE_S: steer -= 1.2 * (1.0 - left  / SAFE_S)
+        if right < SAFE_S: steer += 1.2 * (1.0 - right / SAFE_S)
+
+        err   = max(-math.pi * 0.75, min(math.pi * 0.75, err + steer))
+        omega = max(-0.8, min(0.8, 1.5 * err))  #угловая скорость 
+        #Масштабирующие коэффициенты для линейной скорости
+        tf = max(0.0, 1.0 - abs(err) / (math.pi * 0.6))           #снижение при большом угле
+        pf = min(1.0, max(0.05, (front - SAFE_F) / (SLOW_F - SAFE_F)))  #снижение перед стеной
+        sf = min(1.0, max(0.1,  (min(left, right) - 0.1) / SAFE_S))     #снижение рядом со стеной
+
+        #Линейная скорость: разгоняемся по мере приближения к цели (до 0.4 м)
+        v = MAX_SPEED * 0.95 * min(dist, 0.4) / 0.4 * tf * min(pf, sf)
+
+        bot.vel((v - omega * WHEEL_D / 2) / WHEEL_R,
+                (v + omega * WHEEL_D / 2) / WHEEL_R)
+        return False
+
+
+# ════════════════════════════════════════════════════════════════════════════
+class Bot:
+    def __init__(self):
+        self.robot = Robot()
+        self.ts    = TIMESTEP
+
+        #Приводы колёс
+        self.lm = self.robot.getDevice("left wheel motor")
+        self.rm = self.robot.getDevice("right wheel motor")
+        for m in (self.lm, self.rm):
+            m.setPosition(float("inf"))  #режим скорости (не позиции)
+            m.setVelocity(0)
+
+        #Энкодеры колёс (одометрия)
+        self.le = self.robot.getDevice("left wheel sensor")
+        self.re = self.robot.getDevice("right wheel sensor")
+        self.le.enable(self.ts)
+        self.re.enable(self.ts)
+        self.pl, self.pr = None, None  #предыдущие показания энкодеров
+
+        #Лидар 
+        self.lid = None
+        for n in ["LDS-01", "lidar", "laser", "Lidar"]:
+            d = self.robot.getDevice(n)
+            if d:
+                d.enable(self.ts)
+                try:   d.enablePointCloud()
+                except: pass
+                self.lid = d
+                break
+
+        #Компас
+        self.comp = self.robot.getDevice("compass")
+        if self.comp:
+            self.comp.enable(self.ts)
+
+        #Камера
+        self.cam = None
+        for n in ["camera", "Camera"]:
+            d = self.robot.getDevice(n)
+            if d:
+                d.enable(self.ts)
+                self.cam = d
+                break
+
+        #Дисплей
+        self.disp = Disp(self.robot.getDevice("display"))
+
+        #AprilTag детектор
+        self.detector      = Detector(families='tag36h11')
+        self.camera_params = [221.8, 221.8, 128.0, 128.0]  # fx, fy, cx, cy
+        self.tag_size      = 0.10   # физический размер метки (м)
+
+        #Буфер последних N наблюдений каждой метки
+        self._tag_buf     = {}
+        self._TAG_BUF_LEN = 5
+
+        #Карта и навигатор
+        self.grid = Grid()
+        self.nav  = Nav()
+
+        #Состояние локализации
+        self.x = self.y = self.theta = 0.0
+        self.theta_odom  = 0.0   #угол из одометрии (если нет компаса)
+        self.last_dtheta = 0.0   #последнее приращение угла
+        self.rot_cooldown = 0    #задержка обновления карты после поворота
+        self.last_speed  = 0.0   #суммарный пройденный путь за шаг
+
+        #Состояние планировщика
+        self.gwx = self.gwy = None   #мировые координаты текущей цели
+        self.gcx = self.gcy = None   #ячейка текущей цели
+        self.stuck_goal     = 0      #счётчик шагов на одной цели
+        self.goal_start_time = 0.0
+        self.state  = "DRIVE"
+        self.step_n = 0
+        self.t0     = None
+
+        #Фильтрация скана лидара
+        self._prev_ranges = None
+
+        #Позиция последнего обновления карты
+        self.last_map_x = self.last_map_y = 0.0
+        self.map_skip   = 0
+
+        self._tag_correction_cooldown = 0  #пауза после коррекции по тегу
+
+    def odom(self):
+        l = self.le.getValue()
+        r = self.re.getValue()
+        if self.pl is None:          #первый вызов — только запоминаем
+            self.pl, self.pr = l, r
+            return
+        dl = (l - self.pl) * WHEEL_R   #путь левого колеса (м)
+        dr = (r - self.pr) * WHEEL_R   #путь правого колеса (м)
+        self.pl, self.pr = l, r
+
+        #Защита от выбросов (прыжок > 10 см за шаг)
+        if abs(dl) > 0.1 or abs(dr) > 0.1:
+            return
+
+        dc     = (dl + dr) / 2.0       #линейное смещение центра
+        dtheta = (dr - dl) / WHEEL_D   #приращение угла (рад)
+        self.last_dtheta = dtheta
+        self.last_speed  = abs(dl + dr)
+
+        #Интегрирование позиции (средний угол за шаг)
+        mid    = self.theta + dtheta * 0.5
+        self.x += dc * math.cos(mid)
+        self.y += dc * math.sin(mid)
+
+        #Курс: компас точнее, чем накопление dtheta
+        if self.comp:
+            vals = self.comp.getValues()
+            self.theta = math.atan2(vals[0], vals[1])
+        else:
+            self.theta_odom += dtheta
+            while self.theta_odom >  math.pi: self.theta_odom -= 2 * math.pi
+            while self.theta_odom < -math.pi: self.theta_odom += 2 * math.pi
+            self.theta = self.theta_odom
+
+    def scan(self):
+        if not self.lid:
+            return [], []
+        raw = self.lid.getRangeImage()
+        if not raw:
+            return [], []
+        n    = len(raw)
+        fov  = self.lid.getFov()
+        step = max(1, n // 180)    #прореживаем до ~180 лучей
+        idxs = range(0, n, step)
+        angles = [fov / 2 - i * fov / (n - 1) for i in idxs]
+
+        ranges = []
+        prev   = self._prev_ranges
+        for k, i in enumerate(idxs):
+            v = raw[i]
+            if math.isinf(v) or math.isnan(v) or v <= 0 or v < LID_MIN:
+                ranges.append(None)
+                continue
+            v = min(v, LID_MAX)
+            #Темпоральный фильтр
+            if prev is not None and k < len(prev) and prev[k] is not None:
+                if abs(v - prev[k]) > 0.15:
+                    ranges.append(None)
+                    continue
+            ranges.append(v)
+
+        #Оставляем только лучи в рабочем секторе лидара
+        fr, fa = [], []
+        for r, a in zip(ranges, angles):
+            if abs(math.degrees(a)) <= LID_DEG:
+                fr.append(r)
+                fa.append(a)
+        self._prev_ranges = fr[:]
+        return fr, fa
+
+    def correct_by_tags(self):
+        if not self.cam or self.last_speed > 0.02:
+            return
+
+        img_byte = self.cam.getImage()
+        if not img_byte or len(img_byte) < 1000:
+            return
+        try:
+            img  = np.frombuffer(img_byte, dtype=np.uint8).reshape(
+                       (self.cam.getHeight(), self.cam.getWidth(), 4))
+            gray = cv2.cvtColor(img, cv2.COLOR_BGRA2GRAY)
+            if np.std(gray) < 20:   #слишком тёмный/однородный кадр
+                return
+            with open(os.devnull, 'w') as fn:
+                with redirect_stdout(fn):   #подавляем вывод детектора
+                    tags = self.detector.detect(
+                        gray,
+                        estimate_tag_pose=True,
+                        camera_params=self.camera_params,
+                        tag_size=self.tag_size)
+        except Exception:
+            return
+
+        for tag in tags:
+            if tag.tag_id not in TAG_MAP or tag.decision_margin < 25.0:
+                continue   #неизвестная метка или ненадёжное обнаружение
+
+            rel_x = tag.pose_t[0][0]   #смещение метки влево/вправо
+            rel_z = tag.pose_t[2][0]   #расстояние до метки
+
+            if rel_z > 2.0 or rel_z < 0.1:
+                continue   #слишком далеко или слишком близко
+
+            tt = TAG_MAP[tag.tag_id]
+            #Обратный расчёт позиции робота из известной позиции метки
+            cx = tt["x"] - rel_z * math.cos(self.theta) - rel_x * math.sin(self.theta)
+            cy = tt["y"] - rel_z * math.sin(self.theta) + rel_x * math.cos(self.theta)
+
+            #Буферизация и медианный фильтр
+            tid = tag.tag_id
+            if tid not in self._tag_buf:
+                self._tag_buf[tid] = collections.deque(maxlen=self._TAG_BUF_LEN)
+            self._tag_buf[tid].append((cx, cy))
+
+            if len(self._tag_buf[tid]) < max(2, self._TAG_BUF_LEN // 2):
+                break   #ещё недостаточно наблюдений
+
+            buf_xs = sorted(p[0] for p in self._tag_buf[tid])
+            buf_ys = sorted(p[1] for p in self._tag_buf[tid])
+            cx_med = buf_xs[len(buf_xs) // 2]
+            cy_med = buf_ys[len(buf_ys) // 2]
+
+            dist = math.sqrt((self.x - cx_med) ** 2 + (self.y - cy_med) ** 2)
+
+            if dist > 0.6:
+                self._tag_buf[tid].clear()
+                break
+
+            if dist > 0.02:
+                self._tag_correction_cooldown = 35  #пауза обновления карты
+
+            #чем ближе метка, тем меньше alpha
+            alpha = min(0.15, 0.05 / max(rel_z, 0.3))
+            self.x += alpha * (cx_med - self.x)
+            self.y += alpha * (cy_med - self.y)
+            break   #одной метки за шаг достаточно
+
+    def vel(self, l_or_tuple, r=None):
+        """Устанавливает скорости колёс с ограничением ±MAX_SPEED."""
+        if r is None:
+            l_or_tuple, r = l_or_tuple
+        self.lm.setVelocity(max(-MAX_SPEED, min(MAX_SPEED, l_or_tuple)))
+        self.rm.setVelocity(max(-MAX_SPEED, min(MAX_SPEED, r)))
+
+    def stop(self):
+        self.vel(0, 0)
+
+    def pick(self, mop=False):
+        frs = frontiers(self.grid)
+        if mop:
+            rx, ry = w2c(self.x, self.y)
+            #Все свободные непосещённые ячейки, дальше 15 см
+            unv = [(x, y) for x in range(COLS) for y in range(ROWS)
+                   if self.grid.free(x, y) and not self.grid.vis[x][y]]
+            unv = [c for c in unv if math.sqrt((c[0] - rx) ** 2 + (c[1] - ry) ** 2) * CELL > 0.15]
+            if unv:
+                unv.sort(key=lambda c: (c[0] - rx) ** 2 + (c[1] - ry) ** 2)
+                self.gcx, self.gcy = unv[0]
+                self.gwx, self.gwy = c2w(*unv[0])
+                self.goal_start_time = self.robot.getTime()
+                return
+
+        if not frs:
+            if self.step_n < 1200:
+                #Карта ещё почти пуста — двигаемся наугад
+                self.gwx = self.x + 0.5 * math.cos(self.theta + 0.4)
+                self.gwy = self.y + 0.5 * math.sin(self.theta + 0.4)
+                self.gcx, self.gcy = w2c(self.gwx, self.gwy)
+                return
+            free = sum(1 for x in range(COLS) for y in range(ROWS) if self.grid.free(x, y))
+            if free < 20:
+                #Свободных ячеек слишком мало — продолжаем разведку
+                self.gwx = self.x + 0.4 * math.cos(self.theta)
+                self.gwy = self.y + 0.4 * math.sin(self.theta)
+                self.gcx, self.gcy = w2c(self.gwx, self.gwy)
+                return
+            self.state = "DONE"
+            return
+
+        g = best_frontier(frs, self.x, self.y)
+        if not g:
+            self.state = "DONE"
+            return
+        self.gcx, self.gcy = g
+        self.gwx, self.gwy = c2w(*g)
+        _visited_goals.append(g)
+        if len(_visited_goals) > 20:
+            _visited_goals.pop(0)
+        self.goal_start_time = self.robot.getTime()
+        self.stuck_goal = 0
+
+    def run(self):
+        self.t0 = self.robot.getTime()
+        self.robot.step(self.ts)
+
+        #Прогрев
+        for _ in range(50):
+            if self.robot.step(self.ts) == -1:
+                return
+            self.odom()
+            r, a = self.scan()
+            if r:
+                self.grid.update(self.x, self.y, self.theta, r, a)
+
+        self.pick()   #первая цель
+
+        #Основной цикл
+        while self.robot.step(self.ts) != -1:
+            elapsed = self.robot.getTime() - self.t0
+            self.step_n += 1
+
+            self.odom()
+            ranges, angles = self.scan()
+            self.correct_by_tags()
+
+            if self._tag_correction_cooldown > 0:
+                self._tag_correction_cooldown -= 1
+
+            front_dist, _, _ = (self.nav._sectors(ranges, angles) if ranges else (9.9, 9.9, 9.9))
+
+            #Флаги качества данных для обновления карты
+            wheels_slipping    = abs(self.lm.getVelocity() - self.rm.getVelocity()) > MAX_SPEED * 0.7
+            turning_physically = abs(self.last_dtheta) > 0.04
+
+            if turning_physically:
+                self.rot_cooldown = 6        #ждём 6 шагов после поворота
+            else:
+                self.rot_cooldown = max(0, self.rot_cooldown - 1)
+
+            #Карту обновляем только при надёжных данных
+            can_map = (ranges
+                       and self.nav.mode != "ESCAPE"     #не в режиме выхода из тупика
+                       and self.nav.stuck == 0            #не застряли
+                       and front_dist > 0.22              #не вплотную к стене
+                       and self._tag_correction_cooldown == 0  #не сразу после коррекции
+                       and not turning_physically          #не поворачиваем
+                       and not wheels_slipping             #колёса не буксуют
+                       and self.rot_cooldown == 0)
+
+            if can_map:
+                moved = math.sqrt((self.x - self.last_map_x) ** 2 + (self.y - self.last_map_y) ** 2)
+                #Обновляем карту каждые 4 см движения или если пропустили 6+ шагов
+                if moved >= 0.04 or self.map_skip >= 6:
+                    self.grid.update(self.x, self.y, self.theta, ranges, angles)
+                    self.last_map_x = self.x
+                    self.last_map_y = self.y
+                    self.map_skip = 0
+            else:
+                self.map_skip += 1
+
+            #Переключение фаз
+            if elapsed >= T_TOTAL:
+                self.state = "DONE"
+            elif elapsed >= T_EXPLORE and self.state not in ("DONE", "MOP"):
+                self.state = "MOP"
+                self.pick(mop=True)   #сразу выбираем цель для зачистки
+
+            #Завершение
+            if self.state == "DONE":
+                self.stop()
+                cov = self.grid.coverage()
+                print(f"Итоговое покрытие: {cov:.1f}%")
+                print(f"Затраченное время: {elapsed:.2f} сек.")
+                self.grid.save("final_map.pgm")
+                break
+
+            #Навигация
+            if self.gwx is None:
+                self.pick(mop=(self.state == "MOP"))
+                continue
+
+            done = self.nav.step(self, self.gwx, self.gwy, ranges, angles)
+
+            if self.nav.need_new_goal or done:
+                self.nav.need_new_goal = False
+                self.gwx = self.gwy = None
+                self.pick(mop=(self.state == "MOP"))
+            else:
+                self.stuck_goal += 1
+                goal_age = self.robot.getTime() - self.goal_start_time
+                #Смена цели если застряли на ней > 200 шагов или > 30 секунд
+                if self.stuck_goal > 200 or goal_age > 30.0:
+                    self.gwx = self.gwy = None
+                    self.pick(mop=(self.state == "MOP"))
+
+            #Визуализация каждые 8 шагов
+            if self.step_n % 8 == 0:
+                frs = frontiers(self.grid)
+                self.disp.draw(self.grid, frs, self.gcx, self.gcy, self.x, self.y)
+
+            #Вывод покрытия в консоль периодически
+            if self.step_n % max(1, 5000 // self.ts) == 0:
+                cov = self.grid.coverage()
+                print(f"{cov:.1f}%")
+
+
+if __name__ == "__main__":
+    Bot().run()
